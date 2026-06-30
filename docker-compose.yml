@@ -1,0 +1,80 @@
+# Four-service topology for iteration 2:
+#   frontend (Streamlit)  ->  backend (FastAPI)  ->  github_mcp / jira_mcp
+# The MCP servers are independent containers reached over streamable-HTTP, so a
+# crash in one never takes down the backend or the other server.
+#
+# Secrets come from .env (see .env.example). Run with: docker compose up --build
+
+services:
+  backend:
+    build: .
+    image: agentic-ai-app
+    ports:
+      - "8000:8000"
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      GITHUB_MCP_URL: http://github_mcp:8082/mcp
+      JIRA_MCP_URL: http://jira_mcp:9000/mcp
+      # The GitHub MCP server (HTTP mode) authenticates the *client*, so the
+      # backend needs the PAT to send as a bearer token.
+      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN}
+      AGENT_MAX_TOOL_ITERATIONS: ${AGENT_MAX_TOOL_ITERATIONS:-6}
+    depends_on:
+      - github_mcp
+      - jira_mcp
+
+  frontend:
+    build: .
+    image: agentic-ai-app
+    command:
+      - uv
+      - run
+      - streamlit
+      - run
+      - src/agentic_ai/frontend/app.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+    ports:
+      - "8501:8501"
+    environment:
+      BACKEND_URL: http://backend:8000
+    depends_on:
+      - backend
+
+  github_mcp:
+    image: ghcr.io/github/github-mcp-server
+    command: ["http", "--port", "8082"]
+    environment:
+      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN}
+
+  jira_mcp:
+    image: ghcr.io/sooperset/mcp-atlassian:latest
+    command:
+      - --transport
+      - streamable-http
+      - --port
+      - "9000"
+      - --host
+      - 0.0.0.0
+      - --path
+      - /mcp
+    environment:
+      JIRA_URL: ${JIRA_URL}
+      JIRA_USERNAME: ${JIRA_USERNAME}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN}
+      # Needed only behind a TLS-inspecting proxy (corporate firewall, Cloudflare
+      # Gateway/WARP, Zscaler…), where Atlassian HTTPS would otherwise fail with
+      # CERTIFICATE_VERIFY_FAILED. Trusts a host-built CA bundle (public roots +
+      # the proxy's root); verification stays ON.
+      REQUESTS_CA_BUNDLE: /certs/ca-bundle.pem
+      SSL_CERT_FILE: /certs/ca-bundle.pem
+    volumes:
+      # certs/ is gitignored (local only). Generate the bundle once:
+      #   mkdir -p certs
+      #   security find-certificate -a -p -c "Gateway CA - Cloudflare Managed" \
+      #     /Library/Keychains/System.keychain > certs/corp-ca.pem
+      #   cat /etc/ssl/cert.pem certs/corp-ca.pem > certs/ca-bundle.pem
+      # Not behind such a proxy? Delete this volume + the two *_CA_* env lines above.
+      - ./certs/ca-bundle.pem:/certs/ca-bundle.pem:ro

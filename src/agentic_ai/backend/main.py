@@ -1,11 +1,14 @@
-"""FastAPI backend exposing the iteration-1 mock chat streaming endpoints."""
+"""FastAPI backend: a single MCP-tool-using agent that streams over /chat."""
 
-import asyncio
 import logging
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+
+from agentic_ai.backend.agent import run_stream
+from agentic_ai.backend.mcp_client import MCPManager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -13,7 +16,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("backend")
 
-app = FastAPI(title="Agentic AI Backend — Iteration 1")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Connect MCP servers on startup and tear them down on shutdown."""
+    mcp = MCPManager()
+    await mcp.connect()
+    app.state.mcp = mcp
+    logger.info("startup complete; MCP servers: %s", mcp.connected_servers or "none")
+    try:
+        yield
+    finally:
+        await mcp.aclose()
+        logger.info("shutdown complete")
+
+
+app = FastAPI(title="Agentic AI Backend — Iteration 2", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -24,25 +42,18 @@ class ChatRequest(BaseModel):
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
-    """Return a simple liveness payload."""
-    return {"status": "ok"}
+async def health(request: Request) -> dict[str, object]:
+    """Return liveness plus the set of connected MCP servers."""
+    mcp: MCPManager = request.app.state.mcp
+    return {"status": "ok", "mcp_servers": mcp.connected_servers}
 
 
 @app.post("/chat")
-async def chat(req: ChatRequest) -> StreamingResponse:
-    """Stream a mock token-by-token response for the given chat request."""
+async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
+    """Stream the agent's response to the user message token-by-token."""
     logger.info("chat request thread_id=%s message=%r", req.thread_id, req.message)
-
-    response_text = (
-        f"Hello from thread {req.thread_id[:8]}. "
-        f"You said: {req.message!r}. "
-        f"This is a mock streaming response — real LLMs land in iteration 2."
+    mcp: MCPManager = request.app.state.mcp
+    return StreamingResponse(
+        run_stream(req.message, mcp),
+        media_type="text/plain",
     )
-
-    async def token_stream():
-        for token in response_text.split(" "):
-            await asyncio.sleep(0.05)
-            yield token + " "
-
-    return StreamingResponse(token_stream(), media_type="text/plain")

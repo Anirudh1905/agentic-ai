@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Locally-generated CA bundle for MCP containers behind a TLS-inspecting proxy.
+# Entirely local — see the README's Docker section for how to generate it.
+certs/

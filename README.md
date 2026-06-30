@@ -7,17 +7,41 @@ An iteratively-built agentic system. The end state is a multi-agent workflow tha
 | Iteration | Title                                        | Status         |
 | --------- | -------------------------------------------- | -------------- |
 | 1         | Core Skeleton — Local Hello World           | ✅ Done        |
-| 2         | MCP Integration — Single-Agent Specialist   | ⬜ Not started |
+| 2         | MCP Integration — Single-Agent Specialist   | ✅ Done        |
 | 3         | Multi-Agent Swarm & Handoff                  | ⬜ Not started |
 | 4         | Production Hardening — HITL & Observability | ⬜ Not started |
 
 ## Quick start
 
-Prereqs: `uv` on `PATH` (install via `curl -LsSf https://astral.sh/uv/install.sh | sh`, then `source $HOME/.local/bin/env`).
+### Run the full stack with Docker (recommended for iteration 2)
+
+Prereqs: Docker. Iteration 2 runs four containers — `frontend` (Streamlit),
+`backend` (FastAPI), and the `github_mcp` / `jira_mcp` servers as independent
+microservices the backend reaches over HTTP.
 
 ```bash
-# install deps into .venv (one time)
+cp .env.example .env   # fill in OPENAI_API_KEY + GitHub PAT + Jira creds
+docker compose up --build
+```
+
+- Frontend: `http://localhost:8501`  ·  Backend: `http://localhost:8000`
+- `GET /health` reports which MCP servers connected.
+- First boot pulls the MCP server images — it'll be slower once.
+
+The backend reaches the MCP servers via `GITHUB_MCP_URL` / `JIRA_MCP_URL`. A
+server whose URL is unset is skipped and logged, so the stack still boots and
+streams with one or no tool servers. All backend config is validated by a
+Pydantic `Settings` object (`src/agentic_ai/backend/config.py`); the MCP server
+credentials are injected into their containers by compose.
+
+### Run locally without Docker
+
+`uv` on `PATH` (install via `curl -LsSf https://astral.sh/uv/install.sh | sh`,
+then `source $HOME/.local/bin/env`).
+
+```bash
 uv sync
+cp .env.example .env   # point GITHUB_MCP_URL/JIRA_MCP_URL at reachable servers, or leave unset
 
 # terminal 1 — backend
 uv run uvicorn agentic_ai.backend.main:app --reload --port 8000
@@ -26,7 +50,10 @@ uv run uvicorn agentic_ai.backend.main:app --reload --port 8000
 uv run streamlit run src/agentic_ai/frontend/app.py
 ```
 
-Then open the Streamlit URL it prints (default `http://localhost:8501`) and chat. Each browser session gets its own `thread_id`; the sidebar shows it and offers a "New thread" reset.
+To use the tools this way, run the two MCP servers yourself (e.g. via
+`docker compose up github_mcp jira_mcp`) and point `*_MCP_URL` at their
+`localhost` ports. Each browser session gets its own `thread_id`; the sidebar
+shows it and offers a "New thread" reset.
 
 Smoke-test the backend directly:
 
@@ -45,10 +72,16 @@ The `/chat` response should stream token-by-token with a visible delay, not arri
 agentic-ai/
 ├── pyproject.toml             # uv-managed, Python 3.11
 ├── uv.lock
+├── Dockerfile                 # shared backend + frontend image (uv on python:3.11-slim)
+├── docker-compose.yml         # 4 services: frontend, backend, github_mcp, jira_mcp
+├── .env.example               # all config; copy to .env
 └── src/
     └── agentic_ai/
         ├── backend/
-        │   └── main.py        # FastAPI: POST /chat (mock stream), GET /health
+        │   ├── main.py        # FastAPI: POST /chat (streams agent), GET /health
+        │   ├── config.py      # Pydantic Settings — all env/config
+        │   ├── mcp_client.py  # MCPManager — HTTP MCP sessions + tool routing
+        │   └── agent.py       # OpenAI streaming agent loop with MCP tool calls
         └── frontend/
             └── app.py         # Streamlit chat client
 ```
@@ -91,6 +124,15 @@ To connect real LLMs to your backend and integrate the Model Context Protocol (M
 * **MCP Client Implementation:** Use the official Python `mcp` SDK to spin up an MCP client inside your FastAPI application.
 * **Jira & GitHub MCP Connections:** Connect your MCP client to the official open-source Jira and GitHub MCP servers using your local API tokens/credentials.
 * **Single-Agent Tool Execution:** Create a single developer agent. Prompt it so that if a user asks *"Fetch Jira ticket JIRA-1234"*, the agent successfully recognizes the intent, triggers the Jira MCP tool, reads the response, and streams the summary back to Streamlit.
+
+### What landed
+
+- **Four-container topology** (`docker-compose.yml`): `frontend`, `backend`, and the `github_mcp` / `jira_mcp` servers as independent microservices. The backend reaches the MCP servers over **streamable-HTTP** (not stdio subprocesses), so a crash in one MCP server can't take down the backend or the other server. Backend and frontend share one image (`Dockerfile`).
+- All backend settings live in a Pydantic `Settings(BaseSettings)` (`src/agentic_ai/backend/config.py`) loaded from `.env`; no other module reads the environment directly. The backend needs the MCP server **URLs** (`GITHUB_MCP_URL` / `JIRA_MCP_URL`) plus the GitHub PAT (the GitHub server in HTTP mode authenticates the *client*, so the backend sends it as `Authorization: Bearer`); Jira's own credentials live on its container. See `.env.example`.
+- `src/agentic_ai/backend/mcp_client.py`: `MCPManager` talks to each server via the official `mcp` SDK's `streamablehttp_client`. It discovers tools once at startup (with a short boot-time retry), then opens a **fresh session per tool call** (open → initialize → call → close) — streamable-HTTP sessions expire when idle, so holding one open would fail after a gap. A server whose URL is unset is skipped and logged. Tools are exposed as OpenAI function-tool schemas, namespaced `server__tool` (e.g. `github__search` vs `jira__search`) to avoid collisions, with a `call_tool` dispatcher.
+- `src/agentic_ai/backend/agent.py`: a single developer agent over the OpenAI SDK (`AsyncOpenAI`, `chat.completions` with `stream=True`). It streams text deltas, accumulates streamed `tool_calls`, executes them through `MCPManager`, feeds results back, and loops until a final answer or `AGENT_MAX_TOOL_ITERATIONS`. Model from `OPENAI_MODEL` (default `gpt-4o`).
+- `src/agentic_ai/backend/main.py`: a FastAPI lifespan wires `MCPManager` onto `app.state` (connect on startup, close on shutdown). `/chat` streams `agent.run_stream(...)` over the iteration-1 plain-text `StreamingResponse` contract and still logs `thread_id`. `/health` reports connected MCP servers.
+- Frontend transport is unchanged (still `httpx` + `st.write_stream` over `text/plain`) — only copy was updated.
 
 ---
 

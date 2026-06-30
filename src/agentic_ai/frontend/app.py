@@ -9,9 +9,9 @@ import streamlit as st
 
 BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000")
 
-st.set_page_config(page_title="Agentic AI — Iter 1", page_icon="💬")
-st.title("Agentic AI — Iteration 1")
-st.caption("Mock streaming over FastAPI + Streamlit. No LLMs yet.")
+st.set_page_config(page_title="Agentic AI — Iter 2", page_icon="💬")
+st.title("Agentic AI — Iteration 2")
+st.caption("Live LLM (OpenAI) with Jira + GitHub MCP tools, streamed over FastAPI.")
 
 if "thread_id" not in st.session_state:
     st.session_state.thread_id = str(uuid.uuid4())
